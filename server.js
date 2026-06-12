@@ -309,24 +309,76 @@ app.post('/api/pagos', async (req, res) => {
     const dbConfig = getDbConfig(req);
     connection = await oracledb.getConnection(dbConfig);
     
-    // Insertar en la tabla historial_pagos del esquema SYSTEM
+    // Ejecutar el cálculo y registro mediante un bloque anónimo PL/SQL
     const result = await connection.execute(
-      `INSERT INTO SYSTEM.historial_pagos (
-        cedula, nombre, fecha_nacimiento, horas_laboradas, valor_hora
-      ) VALUES (
-        :cedula, :nombre, TO_DATE(:fechaNacimiento, 'YYYY-MM-DD'), :horas, :valorHora
-      )`,
+      `DECLARE
+          v_cedula           VARCHAR2(10)  := :cedula;
+          v_nombre           VARCHAR2(100) := :nombre;
+          v_fecha_nacimiento DATE          := TO_DATE(:fechaNacimiento, 'YYYY-MM-DD');
+          v_horas_laboradas  NUMBER        := :horas;
+          v_valor_hora       NUMBER        := :valorHora;
+          v_edad             NUMBER;
+          v_sueldo_bruto     NUMBER(10,2);
+          v_descuento_iess   NUMBER(10,2);
+          v_sueldo_neto      NUMBER(10,2);
+      BEGIN
+          -- 1. Calcular edad
+          v_edad := TRUNC(MONTHS_BETWEEN(SYSDATE, v_fecha_nacimiento) / 12);
+          
+          -- 2. Validar regla de negocio (Menores de edad)
+          IF v_edad < 18 THEN
+              :errorOut := 'ERROR: El trabajador es menor de edad (' || v_edad || ' años). No cumple con la edad mínima legal para laborar.';
+              :sueldoBruto := 0;
+              :descuentoIess := 0;
+              :sueldoNeto := 0;
+              :edadOut := v_edad;
+              RETURN;
+          END IF;
+
+          -- 3. Calcular nómina
+          v_sueldo_bruto   := ROUND(v_horas_laboradas * v_valor_hora, 2);
+          v_descuento_iess := ROUND(v_sueldo_bruto * 0.0935, 2);
+          v_sueldo_neto    := v_sueldo_bruto - v_descuento_iess;
+
+          -- 4. Persistir datos crudos
+          INSERT INTO SYSTEM.historial_pagos (
+              cedula, nombre, fecha_nacimiento, horas_laboradas, valor_hora
+          ) VALUES (
+              v_cedula, v_nombre, v_fecha_nacimiento, v_horas_laboradas, v_valor_hora
+          );
+
+          :errorOut := NULL;
+          :sueldoBruto := v_sueldo_bruto;
+          :descuentoIess := v_descuento_iess;
+          :sueldoNeto := v_sueldo_neto;
+          :edadOut := v_edad;
+      END;`,
       {
         cedula,
         nombre,
         fechaNacimiento,
         horas: parseFloat(horas),
-        valorHora: parseFloat(valorHora)
+        valorHora: parseFloat(valorHora),
+        errorOut: { type: oracledb.STRING, dir: oracledb.BIND_OUT, maxSize: 250 },
+        sueldoBruto: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
+        descuentoIess: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
+        sueldoNeto: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
+        edadOut: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
       },
       { autoCommit: true }
     );
 
-    res.status(201).json({ success: true, rowsAffected: result.rowsAffected });
+    if (result.outBinds.errorOut) {
+      return res.status(400).json({ error: result.outBinds.errorOut });
+    }
+
+    res.status(201).json({ 
+      success: true, 
+      sueldoBruto: result.outBinds.sueldoBruto,
+      descuentoIess: result.outBinds.descuentoIess,
+      sueldoNeto: result.outBinds.sueldoNeto,
+      edad: result.outBinds.edadOut
+    });
   } catch (err) {
     console.error("Error al guardar registro:", err);
     res.status(500).json({ error: err.message });
